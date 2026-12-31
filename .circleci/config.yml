@@ -1,0 +1,14 @@
+# The probe repo's own (local) pipeline.
+version: 2.1
+
+jobs:
+  hello:
+    docker:
+      - image: cimg/base:current
+    steps:
+      - run: echo "local pipeline ran"
+
+workflows:
+  local:
+    jobs:
+      - hello
