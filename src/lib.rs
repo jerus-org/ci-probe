@@ -1,5 +1,5 @@
 /// Set to `false` in a scenario branch to make the shared checks fail.
-pub const HEALTHY: bool = true;
+pub const HEALTHY: bool = false;
 
 #[cfg(test)]
 mod tests {
