@@ -12,3 +12,6 @@ workflows:
   local:
     jobs:
       - hello
+  "compat - 1b06393a":
+    jobs:
+      - hello
