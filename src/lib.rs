@@ -8,3 +8,4 @@ mod tests {
         assert!(super::HEALTHY);
     }
 }
+// cache probe: second run
