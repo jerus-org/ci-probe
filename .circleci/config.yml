@@ -1,14 +1,23 @@
-# The probe repo's own (local) pipeline.
 version: 2.1
 
+orbs:
+  toolkit: jerus-org/circleci-toolkit@8.1.4
+
 jobs:
-  hello:
-    docker:
-      - image: cimg/base:current
+  seed-cache:
+    executor: toolkit/rust_env_rolling
     steps:
-      - run: echo "local pipeline ran"
+      - checkout
+      - run: |
+          mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git"
+          echo "written by the local pipeline at $CIRCLE_SHA1" > "$HOME/.cargo/registry/.probe-marker"
+      - save_cache:
+          key: deps-v1-{{ arch }}-{{ checksum "Cargo.lock" }}
+          paths:
+            - ~/.cargo/registry
+            - ~/.cargo/git
 
 workflows:
   local:
     jobs:
-      - hello
+      - seed-cache
