@@ -1,14 +1,1328 @@
 # The probe repo's own (local) pipeline.
+# circleci-toolkit jobs inlined from 6ef57a5, run with use_cache: false.
 version: 2.1
+orbs:
+  tk:
+    version: 2.1
+    orbs:
+      sonarcloud: sonarsource/sonarcloud@4.2.0
+      codecov: codecov/codecov@6.2.0
+      node: circleci/node@7.3.0
+    executors:
+      rust_env_rolling:
+        parameters:
+          resource_class:
+            type: string
+            default: medium
+        resource_class: << parameters.resource_class >>
+        docker:
+        - image: jerusdp/ci-rust:rolling-6mo@sha256:ab4d0a3a529dbcd11d606a18b60d5b030a1b1f107780f8b100ecd71818bbefee
+        environment:
+          CARGO_INCREMENTAL: '0'
+          RUSTC_WRAPPER: sccache
+          SCCACHE_CACHE_SIZE: 5G
+      audit_env:
+        parameters:
+          resource_class:
+            type: string
+            default: small
+        resource_class: << parameters.resource_class >>
+        docker:
+        - image: jerusdp/ci-rust:audit
+    commands:
+      restore_sccache_cache:
+        parameters:
+          cache_version:
+            type: string
+            default: v1
+          namespace:
+            type: string
+            default: ''
+        steps:
+        - when:
+            condition: << parameters.namespace >>
+            steps:
+            - restore_cache:
+                name: Restore sccache cache (<< parameters.namespace >>)
+                keys:
+                - sccache-<< parameters.cache_version >>-{{ arch }}-<< parameters.namespace >>-
+        - unless:
+            condition: << parameters.namespace >>
+            steps:
+            - restore_cache:
+                name: Restore sccache cache
+                keys:
+                - sccache-<< parameters.cache_version >>-{{ arch }}-
+      save_sccache_cache:
+        parameters:
+          cache_version:
+            type: string
+            default: v1
+          namespace:
+            type: string
+            default: ''
+        steps:
+        - run:
+            name: sccache stats
+            when: always
+            command: sccache --show-stats || true
+        - when:
+            condition: << parameters.namespace >>
+            steps:
+            - save_cache:
+                name: Save sccache cache (<< parameters.namespace >>)
+                key: sccache-<< parameters.cache_version >>-{{ arch }}-<< parameters.namespace >>-{{ .Revision }}
+                paths:
+                - ~/.cache/sccache
+        - unless:
+            condition: << parameters.namespace >>
+            steps:
+            - save_cache:
+                name: Save sccache cache
+                key: sccache-<< parameters.cache_version >>-{{ arch }}-{{ .Revision }}
+                paths:
+                - ~/.cache/sccache
+      doc_build_from_tarball:
+        parameters:
+          cargo_package:
+            type: string
+            default: ''
+        steps:
+        - run:
+            name: Build docs from the packaged tarball (docs.rs reproduction)
+            command: |
+              set -euo pipefail
 
-jobs:
-  hello:
-    docker:
-      - image: cimg/base:current
-    steps:
-      - run: echo "local pipeline ran"
+              rm -rf target/package
+              if [ -n "<< parameters.cargo_package >>" ]; then
+                cargo package -p "<< parameters.cargo_package >>" --no-verify
+              else
+                cargo package --no-verify
+              fi
 
+              shopt -s nullglob
+              crates=(target/package/*.crate)
+              if [ ${#crates[@]} -eq 0 ]; then
+                echo "No .crate produced by cargo package" >&2
+                exit 1
+              fi
+
+              fail=0
+              for crate in "${crates[@]}"; do
+                tmp=$(mktemp -d)
+                tar xzf "$crate" -C "$tmp"
+                dir=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d)
+                echo "== docs.rs reproduction: $(basename "$crate") =="
+                # Run inside the extracted standalone crate so docs.rs metadata-relative
+                # paths (e.g. --html-in-header) resolve as they do on docs.rs, and only
+                # the published files are present. Nightly is required for cargo-docs-rs.
+                if ! ( cd "$dir" && cargo +nightly docs-rs ); then
+                  fail=1
+                fi
+                rm -rf "$tmp"
+              done
+              exit $fail
+      select_rust_version:
+        parameters:
+          rust_version:
+            type: string
+            default: stable
+        steps:
+        - run:
+            name: Select Rust version
+            command: |
+              REQUESTED_VERSION="<<parameters.rust_version>>"
+
+              # Handle special versions that are always available
+              if [ "$REQUESTED_VERSION" = "stable" ] || [ "$REQUESTED_VERSION" = "beta" ] || [ "$REQUESTED_VERSION" = "nightly" ]; then
+                echo "Using Rust $REQUESTED_VERSION"
+                echo "export RUST_VERSION=$REQUESTED_VERSION" >> "$BASH_ENV"
+                exit 0
+              fi
+
+              # Check if requested version exists
+              if rustup show | grep -q "^$REQUESTED_VERSION"; then
+                echo "Requested Rust version $REQUESTED_VERSION is available"
+                echo "export RUST_VERSION=$REQUESTED_VERSION" >> "$BASH_ENV"
+                exit 0
+              fi
+
+              # Fallback: find oldest available stable version
+              echo "WARNING: Requested Rust version $REQUESTED_VERSION is not available in this container"
+              echo "Available toolchains:"
+              rustup show
+
+              # Get the oldest numbered version (excludes stable/beta/nightly)
+              OLDEST_VERSION=$(rustup toolchain list | grep -E '^[0-9]+\.[0-9]+' | sort -V | head -1 | sed 's/-.*//')
+
+              if [ -z "$OLDEST_VERSION" ]; then
+                echo "ERROR: No stable Rust versions found in container, falling back to 'stable'"
+                OLDEST_VERSION="stable"
+              fi
+
+              echo ""
+              echo "FALLBACK: Using oldest available version: $OLDEST_VERSION"
+              echo "Consider updating your MSRV to at least $OLDEST_VERSION"
+              echo ""
+              echo "export RUST_VERSION=$OLDEST_VERSION" >> "$BASH_ENV"
+      cargo_build:
+        parameters:
+          rust_version:
+            default: stable
+            type: string
+          cargo_args:
+            type: string
+            default: ''
+          cargo_all_features:
+            type: boolean
+            default: true
+          cargo_package:
+            type: string
+            default: ''
+          cargo_target:
+            type: string
+            default: ''
+          cargo_bin:
+            type: string
+            default: ''
+        steps:
+        - run:
+            name: Check build <<parameters.rust_version>>
+            command: |2
+
+              if [ "<< parameters.cargo_all_features >>" == true ]; then
+                  all_features=" --all-features "
+              else
+                  all_features=""
+              fi
+
+              if [ "<< parameters.cargo_package >>" != "" ]; then
+                  package=" --package << parameters.cargo_package >>"
+              else
+                  package=""
+              fi
+
+              if [ "<<parameters.cargo_bin>>" != "" ]; then
+                  bin=" --bin <<parameters.cargo_bin>>"
+              else
+                  bin=""
+              fi
+
+              if [ "<< parameters.cargo_target >>" != "" ]; then
+                  target=" --target << parameters.cargo_target >>"
+              else
+                  target=""
+              fi
+
+              cargo +<<parameters.rust_version>> build \
+                <<parameters.cargo_args>> \
+                $all_features \
+                $package \
+                $bin \
+                $target
+      checkout_target_branch:
+        parameters:
+          branch:
+            type: string
+        steps:
+        - run:
+            name: Check out the head of << parameters.branch >>
+            command: |
+              set -eo pipefail
+
+              pcu checkout --branch "<< parameters.branch >>"
+              git log -1 --format='Head of << parameters.branch >>: %h %s'
+      create_issue:
+        parameters:
+          dry_run:
+            type: boolean
+            default: false
+        steps:
+        - run:
+            name: Create GitHub issue
+            command: |
+              set -eo pipefail
+
+              if [ -z "${ISSUE_TITLE:-}" ]; then
+                echo "ERROR: ISSUE_TITLE environment variable is not set"
+                exit 1
+              fi
+
+              if [ -n "${ISSUE_BODY_FILE:-}" ] && [ -f "${ISSUE_BODY_FILE}" ]; then
+                body="$(cat "${ISSUE_BODY_FILE}")"
+              else
+                body="${ISSUE_BODY:-}"
+              fi
+
+              dry_run_flag=""
+              if [ "<< parameters.dry_run >>" == "true" ]; then
+                dry_run_flag="--dry-run"
+              fi
+
+              pcu create-issue \
+                --title "${ISSUE_TITLE}" \
+                --body "${body}" \
+                ${dry_run_flag}
+      comment_pr:
+        parameters:
+          dry_run:
+            type: boolean
+            default: false
+        steps:
+        - run:
+            name: Post PR comment
+            command: "set -eo pipefail\n\nif [ -z \"${CIRCLE_PR_NUMBER:-}\" ]; then\n  echo \"CIRCLE_PR_NUMBER is not set \u2014 skipping PR comment (not a PR pipeline).\"\n  exit 0\nfi\n\nif [ -n \"${COMMENT_BODY_FILE:-}\" ] && [ -f \"${COMMENT_BODY_FILE}\" ]; then\n  body=\"$(cat \"${COMMENT_BODY_FILE}\")\"\nelse\n  body=\"${COMMENT_BODY:-}\"\nfi\n\ndry_run_flag=\"\"\nif [ \"<< parameters.dry_run >>\" == \"true\" ]; then\n  dry_run_flag=\"--dry-run\"\nfi\n\npcu comment-pr \\\n  --body \"${body}\" \\\n  ${dry_run_flag}\n"
+      cargo_audit:
+        parameters:
+          ignore_advisories:
+            type: string
+            default: ''
+        steps:
+        - when:
+            condition:
+              not:
+                equal:
+                - << parameters.ignore_advisories >>
+                - ''
+            steps:
+            - run:
+                name: Set advisory ignore string
+                command: |
+                  set -exo pipefail
+                  ignore_advisories=""
+                  for advisory in << parameters.ignore_advisories >>; do
+                    ignore_advisories="$ignore_advisories --ignore $advisory"
+                  done
+                  echo "export IGNORE_ADVISORIES=\"$ignore_advisories\"" >> "$BASH_ENV"
+        - run:
+            name: Security audit against RUSTSEC
+            command: |
+              set -exo pipefail
+              cargo audit -D warnings $IGNORE_ADVISORIES
+        - run:
+            name: Update cargo.lock and run security audit
+            command: |
+              cargo update && cargo audit -D warnings $IGNORE_ADVISORIES
+            when: on_fail
+    jobs:
+      idiomatic_rust:
+        executor:
+          name: rust_env_rolling
+          resource_class: << parameters.resource_class >>
+        parameters:
+          resource_class:
+            type: string
+            default: medium
+          lint_flags:
+            type: string
+            default: ''
+          clippy_report:
+            type: boolean
+            default: false
+          cache_version:
+            type: string
+            default: v1
+          use_cache:
+            type: boolean
+            default: true
+        steps:
+        - checkout
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - restore_cache:
+                name: Restore dependency cache
+                keys:
+                - |
+                  deps-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.lock" }}
+                - deps-<< parameters.cache_version >>-{{ arch }}-
+            - restore_sccache_cache:
+                cache_version: << parameters.cache_version >>
+                namespace: clippy
+        - run:
+            name: Check rust version for code
+            command: cargo --version
+        - unless:
+            condition: << parameters.clippy_report >>
+            steps:
+            - run:
+                name: Check idiomatic code use with Clippy
+                command: |
+                  cargo clippy \
+                   --all \
+                   --tests \
+                   --all-features \
+                   -- -D warnings \
+                   << parameters.lint_flags >>
+        - when:
+            condition: << parameters.clippy_report >>
+            steps:
+            - run:
+                name: Check idiomatic code use with Clippy (JSON report)
+                command: |
+                  # --message-format=json is the format SonarQube Cloud's external
+                  # Clippy report importer expects. It replaces the human-readable
+                  # output entirely, so the rendered text is recovered from
+                  # .message.rendered below -- otherwise a failing lint would show
+                  # no diagnostics at all and the gate would be unusable.
+                  exit_code=0
+                  cargo clippy \
+                   --all \
+                   --tests \
+                   --all-features \
+                   --message-format=json \
+                   -- -D warnings \
+                   << parameters.lint_flags >> \
+                   > clippy-report.json 2> clippy-stderr.txt || exit_code=$?
+
+                  # cargo writes progress and any hard build errors to stderr, and
+                  # those never appear in the JSON. Always surface it.
+                  if [ -s clippy-stderr.txt ]; then
+                    cat clippy-stderr.txt
+                  fi
+
+                  # The heredoc operator is escaped as \<< because CircleCI reads a
+                  # bare one as an unclosed parameter tag and rejects the config --
+                  # same convention as optional_builds. jq is not in the image.
+                  python3 - clippy-report.json \<<'RENDER'
+                  import json
+                  import sys
+
+                  with open(sys.argv[1]) as report:
+                      for line in report:
+                          try:
+                              msg = json.loads(line)
+                          except ValueError:
+                              continue
+                          if msg.get("reason") != "compiler-message":
+                              continue
+                          rendered = (msg.get("message") or {}).get("rendered")
+                          if rendered:
+                              sys.stdout.write(rendered)
+                  RENDER
+
+                  echo "cargo clippy exit=${exit_code}"
+                  exit "${exit_code}"
+            - persist_to_workspace:
+                root: .
+                paths:
+                - clippy-report.json
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - save_cache:
+                name: Save dependency cache
+                key: |
+                  deps-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.lock" }}
+                paths:
+                - ~/.cargo/registry
+                - ~/.cargo/git
+            - save_sccache_cache:
+                cache_version: << parameters.cache_version >>
+                namespace: clippy
+      test_doc_build:
+        executor:
+          name: rust_env_rolling
+          resource_class: << parameters.resource_class >>
+        parameters:
+          resource_class:
+            type: string
+            default: medium
+          from_tarball:
+            type: boolean
+            default: false
+          cargo_package:
+            type: string
+            default: ''
+          cache_version:
+            type: string
+            default: v1
+          doc_target:
+            type: string
+            default: --lib
+          use_cache:
+            type: boolean
+            default: true
+        environment:
+          RUSTDOCFLAGS: --cfg docsrs -Dwarnings
+        steps:
+        - checkout
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - restore_cache:
+                name: Restore dependency cache
+                keys:
+                - |
+                  deps-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.lock" }}
+                - deps-<< parameters.cache_version >>-{{ arch }}-
+            - restore_sccache_cache:
+                cache_version: << parameters.cache_version >>
+                namespace: docs
+        - run:
+            name: Test generation of all of the documentation for the crate
+            command: |
+              cargo +nightly doc \
+              << parameters.doc_target >> \
+              --no-deps \
+              --all-features \
+              --document-private-items
+        - when:
+            condition: << parameters.from_tarball >>
+            steps:
+            - doc_build_from_tarball:
+                cargo_package: << parameters.cargo_package >>
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - save_cache:
+                name: Save dependency cache
+                key: |
+                  deps-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.lock" }}
+                paths:
+                - ~/.cargo/registry
+                - ~/.cargo/git
+            - save_sccache_cache:
+                cache_version: << parameters.cache_version >>
+                namespace: docs
+      common_tests:
+        executor:
+          name: rust_env_rolling
+          resource_class: << parameters.resource_class >>
+        parameters:
+          resource_class:
+            type: string
+            default: medium
+          cargo_all_features:
+            default: true
+            type: boolean
+          cargo_args:
+            default: ''
+            type: string
+          cargo_package:
+            default: ''
+            type: string
+          cargo_target:
+            default: ''
+            type: string
+          min_rust_version:
+            type: string
+          test_runner:
+            default: test
+            enum:
+            - test
+            - nextest
+            type: enum
+          nextest_profile:
+            default: ''
+            type: string
+          run_doctests:
+            default: true
+            type: boolean
+          cache_version:
+            type: string
+            default: v1
+          use_cache:
+            type: boolean
+            default: true
+        steps:
+        - checkout
+        - select_rust_version:
+            rust_version: << parameters.min_rust_version >>
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - restore_cache:
+                name: Restore dependency cache
+                keys:
+                - |
+                  deps-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.lock" }}
+                - deps-<< parameters.cache_version >>-{{ arch }}-
+            - restore_sccache_cache:
+                cache_version: << parameters.cache_version >>
+                namespace: test
+        - run:
+            command: cargo "+${RUST_VERSION}" --version
+            name: Check rust version for code
+        - run:
+            command: |
+              rustfmt --version
+              cargo fmt --all -- --check
+            name: Check formatting for code
+        - when:
+            condition:
+              equal:
+              - << parameters.test_runner >>
+              - test
+            steps:
+            - run:
+                name: Run tests with cargo test
+                command: |
+                  if [ "<< parameters.cargo_all_features >>" == true ]; then
+                      all_features=" --all-features "
+                  else
+                      all_features=""
+                  fi
+
+                  if [ "<< parameters.cargo_package >>" != "" ]; then
+                      package=" --package << parameters.cargo_package >>"
+                  else
+                      package=""
+                  fi
+
+                  if [ "<< parameters.cargo_target >>" != "" ]; then
+                      target=" --target << parameters.cargo_target >>"
+                  else
+                      target=""
+                  fi
+
+                  cargo "+${RUST_VERSION}" test \
+                    << parameters.cargo_args >> \
+                    $all_features \
+                    $package \
+                    $target
+        - when:
+            condition:
+              equal:
+              - << parameters.test_runner >>
+              - nextest
+            steps:
+            - run:
+                name: Run tests with cargo nextest
+                command: |
+                  if [ "<< parameters.cargo_all_features >>" == true ]; then
+                      all_features=" --all-features "
+                  else
+                      all_features=""
+                  fi
+
+                  if [ "<< parameters.cargo_package >>" != "" ]; then
+                      package=" --package << parameters.cargo_package >>"
+                  else
+                      package=""
+                  fi
+
+                  if [ "<< parameters.cargo_target >>" != "" ]; then
+                      target=" --target << parameters.cargo_target >>"
+                  else
+                      target=""
+                  fi
+
+                  if [ "<< parameters.nextest_profile >>" != "" ]; then
+                      profile=" --profile << parameters.nextest_profile >>"
+                  else
+                      profile=""
+                  fi
+
+                  cargo "+${RUST_VERSION}" nextest run \
+                    << parameters.cargo_args >> \
+                    $all_features \
+                    $package \
+                    $target \
+                    $profile
+        - when:
+            condition:
+              and:
+              - equal:
+                - << parameters.test_runner >>
+                - nextest
+              - << parameters.run_doctests >>
+            steps:
+            - run:
+                name: Run doctests (nextest skips them)
+                command: |
+                  if [ "<< parameters.cargo_all_features >>" == true ]; then
+                      all_features=" --all-features "
+                  else
+                      all_features=""
+                  fi
+
+                  if [ "<< parameters.cargo_package >>" != "" ]; then
+                      package=" --package << parameters.cargo_package >>"
+                  else
+                      package=""
+                  fi
+
+                  cargo "+${RUST_VERSION}" test --doc \
+                    $all_features \
+                    $package
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - save_cache:
+                name: Save dependency cache
+                key: |
+                  deps-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.lock" }}
+                paths:
+                - ~/.cargo/registry
+                - ~/.cargo/git
+            - save_sccache_cache:
+                cache_version: << parameters.cache_version >>
+                namespace: test
+      msrv_verify:
+        executor:
+          name: rust_env_rolling
+          resource_class: << parameters.resource_class >>
+        parameters:
+          resource_class:
+            type: string
+            default: medium
+          manifest_path:
+            type: string
+            default: Cargo.toml
+          cache_version:
+            type: string
+            default: v1
+          use_cache:
+            type: boolean
+            default: true
+        environment:
+          CARGO_TARGET_DIR: /tmp/target-msrv-verify
+        steps:
+        - checkout
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - restore_cache:
+                name: Restore dependency cache
+                keys:
+                - |
+                  deps-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.lock" }}
+                - deps-<< parameters.cache_version >>-{{ arch }}-
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - restore_cache:
+                name: Restore MSRV toolchain cache
+                keys:
+                - |
+                  msrv-toolchain-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.toml" }}
+                - msrv-toolchain-<< parameters.cache_version >>-{{ arch }}-
+            - restore_sccache_cache:
+                cache_version: << parameters.cache_version >>
+                namespace: msrv
+        - run:
+            name: Verify declared MSRV (cargo msrv verify)
+            command: |
+              cargo msrv --version
+              cargo msrv verify --manifest-path "<< parameters.manifest_path >>"
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - save_cache:
+                name: Save dependency cache
+                key: |
+                  deps-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.lock" }}
+                paths:
+                - ~/.cargo/registry
+                - ~/.cargo/git
+            - save_cache:
+                name: Save MSRV toolchain cache
+                key: |
+                  msrv-toolchain-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.toml" }}
+                paths:
+                - ~/.rustup/toolchains
+            - save_sccache_cache:
+                cache_version: << parameters.cache_version >>
+                namespace: msrv
+      msrv_build:
+        executor:
+          name: rust_env_rolling
+          resource_class: << parameters.resource_class >>
+        parameters:
+          resource_class:
+            type: string
+            default: medium
+          min_rust_version:
+            type: string
+          cargo_all_features:
+            type: boolean
+            default: true
+          cargo_args:
+            type: string
+            default: ''
+          cargo_package:
+            type: string
+            default: ''
+          cargo_target:
+            type: string
+            default: ''
+          cache_version:
+            type: string
+            default: v1
+          use_cache:
+            type: boolean
+            default: true
+        steps:
+        - checkout
+        - select_rust_version:
+            rust_version: << parameters.min_rust_version >>
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - restore_cache:
+                name: Restore dependency cache
+                keys:
+                - |
+                  deps-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.lock" }}
+                - deps-<< parameters.cache_version >>-{{ arch }}-
+            - restore_sccache_cache:
+                cache_version: << parameters.cache_version >>
+                namespace: msrv
+        - cargo_build:
+            rust_version: ${RUST_VERSION}
+            cargo_args: --target-dir /tmp/target-msrv << parameters.cargo_args >>
+            cargo_all_features: << parameters.cargo_all_features >>
+            cargo_package: << parameters.cargo_package >>
+            cargo_target: << parameters.cargo_target >>
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - save_cache:
+                name: Save dependency cache
+                key: |
+                  deps-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.lock" }}
+                paths:
+                - ~/.cargo/registry
+                - ~/.cargo/git
+            - save_sccache_cache:
+                cache_version: << parameters.cache_version >>
+                namespace: msrv
+      required_builds:
+        executor:
+          name: rust_env_rolling
+          resource_class: << parameters.resource_class >>
+        parameters:
+          resource_class:
+            type: string
+            default: medium
+          min_rust_version:
+            type: string
+          cargo_all_features:
+            type: boolean
+            default: true
+          cargo_args:
+            type: string
+            default: ''
+          cargo_package:
+            type: string
+            default: ''
+          cargo_target:
+            type: string
+            default: ''
+          min_cargo_target:
+            type: string
+            default: ''
+          cache_version:
+            type: string
+            default: v1
+          skip_msrv:
+            type: boolean
+            default: false
+          use_cache:
+            type: boolean
+            default: true
+        steps:
+        - checkout
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - restore_cache:
+                name: Restore dependency cache
+                keys:
+                - |
+                  deps-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.lock" }}
+                - deps-<< parameters.cache_version >>-{{ arch }}-
+            - restore_sccache_cache:
+                cache_version: << parameters.cache_version >>
+                namespace: build
+        - run:
+            name: Check rust version for code
+            command: cargo --version
+        - run:
+            name: Installed targets
+            command: rustup target list --installed
+        - cargo_build:
+            rust_version: stable
+            cargo_all_features: <<parameters.cargo_all_features>>
+            cargo_args: <<parameters.cargo_args>>
+            cargo_package: << parameters.cargo_package >>
+            cargo_target: << parameters.cargo_target >>
+        - when:
+            condition:
+              not: << parameters.skip_msrv >>
+            steps:
+            - select_rust_version:
+                rust_version: << parameters.min_rust_version >>
+            - cargo_build:
+                rust_version: ${RUST_VERSION}
+                cargo_args: --target-dir /tmp/target-msrv << parameters.cargo_args >>
+                cargo_package: << parameters.cargo_package >>
+                cargo_target: << parameters.min_cargo_target >>
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - save_cache:
+                name: Save dependency cache
+                key: |
+                  deps-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.lock" }}
+                paths:
+                - ~/.cargo/registry
+                - ~/.cargo/git
+            - save_sccache_cache:
+                cache_version: << parameters.cache_version >>
+                namespace: build
+      code_coverage:
+        executor:
+          name: rust_env_rolling
+          resource_class: << parameters.resource_class >>
+        parameters:
+          resource_class:
+            type: string
+            default: large
+          codecov:
+            type: boolean
+            default: true
+          package:
+            type: string
+            default: ''
+          cache_version:
+            type: string
+            default: v1
+          test_runner:
+            type: enum
+            enum:
+            - test
+            - nextest
+            default: test
+          nextest_profile:
+            type: string
+            default: ''
+          target_branch:
+            type: string
+            default: ''
+          persist_report:
+            type: boolean
+            default: false
+          use_cache:
+            type: boolean
+            default: true
+        steps:
+        - checkout
+        - when:
+            condition: << parameters.target_branch >>
+            steps:
+            - checkout_target_branch:
+                branch: << parameters.target_branch >>
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - restore_cache:
+                name: Restore dependency cache
+                keys:
+                - |
+                  deps-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.lock" }}
+                - deps-<< parameters.cache_version >>-{{ arch }}-
+            - restore_sccache_cache:
+                cache_version: << parameters.cache_version >>
+                namespace: coverage
+        - run:
+            name: Code coverage
+            command: |
+              set -eo pipefail
+
+              if [[ "<< parameters.package >>" != "" ]]; then
+                package="--package << parameters.package >>"
+              else
+                package=""
+              fi
+
+              mkdir -p coverage
+              if [[ "<< parameters.test_runner >>" == "nextest" ]]; then
+                profile=""
+                if [[ "<< parameters.nextest_profile >>" != "" ]]; then
+                  profile="--profile << parameters.nextest_profile >>"
+                fi
+                cargo llvm-cov nextest $profile --lcov --output-path coverage/lcov.info --all-features $package
+              else
+                cargo llvm-cov --lcov --output-path coverage/lcov.info --all-features $package
+              fi
+        - run:
+            name: Code Coverage Summary
+            command: |
+              cargo llvm-cov report --summary-only
+        - when:
+            condition: << parameters.persist_report >>
+            steps:
+            - run:
+                name: Record the commit the report covers
+                command: git rev-parse HEAD > coverage/head-sha
+            - persist_to_workspace:
+                root: .
+                paths:
+                - coverage
+        - when:
+            condition: << parameters.codecov >>
+            steps:
+            - codecov/upload
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - save_cache:
+                name: Save dependency cache
+                key: |
+                  deps-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.lock" }}
+                paths:
+                - ~/.cargo/registry
+                - ~/.cargo/git
+            - save_sccache_cache:
+                cache_version: << parameters.cache_version >>
+                namespace: coverage
+      optional_builds:
+        executor:
+          name: rust_env_rolling
+          resource_class: << parameters.resource_class >>
+        parameters:
+          resource_class:
+            type: string
+            default: medium
+          cargo_all_features:
+            type: boolean
+            default: true
+          cargo_args:
+            type: string
+            default: ''
+          cargo_package:
+            type: string
+            default: ''
+          cargo_target:
+            type: string
+            default: ''
+          cache_version:
+            type: string
+            default: v1
+          use_cache:
+            type: boolean
+            default: true
+        steps:
+        - checkout
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - restore_cache:
+                name: Restore dependency cache
+                keys:
+                - |
+                  deps-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.lock" }}
+                - deps-<< parameters.cache_version >>-{{ arch }}-
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - restore_cache:
+                name: Restore toolchain cache
+                keys:
+                - optional-rustup-<< parameters.cache_version >>-{{ arch }}-
+        - run:
+            name: Check rust version for code
+            command: cargo --version
+        - run:
+            name: Build nightly
+            command: |
+              if [ "<< parameters.cargo_all_features >>" == true ]; then
+                  all_features=" --all-features "
+              else
+                  all_features=""
+              fi
+
+              if [ "<< parameters.cargo_package >>" != "" ]; then
+                  package=" --package << parameters.cargo_package >>"
+              else
+                  package=""
+              fi
+
+              if [ "<< parameters.cargo_target >>" != "" ]; then
+                  target=" --target << parameters.cargo_target >>"
+              else
+                  target=""
+              fi
+
+              build_exit=0
+              cargo +nightly build \
+                << parameters.cargo_args >> \
+                $all_features \
+                $package \
+                $target \
+              || build_exit=$?
+
+              if [ $build_exit -ne 0 ]; then
+                echo "Nightly build FAILED (exit=${build_exit})"
+                echo 'export OPTIONAL_NIGHTLY_FAILED=true' >> "$BASH_ENV"
+              fi
+        - run:
+            name: Build beta
+            command: |
+              if [ "<< parameters.cargo_all_features >>" == true ]; then
+                  all_features=" --all-features "
+              else
+                  all_features=""
+              fi
+
+              if [ "<< parameters.cargo_package >>" != "" ]; then
+                  package=" --package << parameters.cargo_package >>"
+              else
+                  package=""
+              fi
+
+              if [ "<< parameters.cargo_target >>" != "" ]; then
+                  target=" --target << parameters.cargo_target >>"
+              else
+                  target=""
+              fi
+
+              build_exit=0
+              cargo +beta build \
+                << parameters.cargo_args >> \
+                $all_features \
+                $package \
+                $target \
+              || build_exit=$?
+
+              if [ $build_exit -ne 0 ]; then
+                echo "Beta build FAILED (exit=${build_exit})"
+                echo 'export OPTIONAL_BETA_FAILED=true' >> "$BASH_ENV"
+              fi
+        - run:
+            name: Determine build failure summary
+            command: "nightly_failed=\"${OPTIONAL_NIGHTLY_FAILED:-false}\"\nbeta_failed=\"${OPTIONAL_BETA_FAILED:-false}\"\n\nif [ \"$nightly_failed\" != \"true\" ] && [ \"$beta_failed\" != \"true\" ]; then\n  echo \"All optional builds passed.\"\n  circleci-agent step halt\nfi\n\nif [ \"$nightly_failed\" = \"true\" ] && [ \"$beta_failed\" = \"true\" ]; then\n  toolchains=\"nightly and beta\"\nelif [ \"$nightly_failed\" = \"true\" ]; then\n  toolchains=\"nightly\"\nelse\n  toolchains=\"beta\"\nfi\n\necho \"export ISSUE_TITLE=\\\"ci: optional_builds ${toolchains} failure on ${CIRCLE_BRANCH}\\\"\" >> \"$BASH_ENV\"\necho \"export ISSUE_BODY_FILE=/tmp/optional_builds_issue_body.md\" >> \"$BASH_ENV\"\necho \"export COMMENT_BODY_FILE=/tmp/optional_builds_pr_comment.md\" >> \"$BASH_ENV\"\n\ncat > /tmp/optional_builds_issue_body.md \\<<BODY\n## Optional build failure\n\n**Toolchains:** ${toolchains}\n**Branch:** ${CIRCLE_BRANCH}\n**Commit:** ${CIRCLE_SHA1}\n**CI Job:** ${CIRCLE_BUILD_URL}\nBODY\n\
+              \ncat > /tmp/optional_builds_pr_comment.md \\<<COMMENT\n## :warning: Optional build failure \u2014 reviewer action may be needed\n\nThe \\`optional_builds\\` job detected a failure on **${toolchains}** toolchain(s).\nThis does not block the PR but you may want to investigate before approving.\n\n| | |\n|---|---|\n| **Branch** | ${CIRCLE_BRANCH} |\n| **Commit** | ${CIRCLE_SHA1} |\n| **CI Job** | ${CIRCLE_BUILD_URL} |\n\nA tracking issue has been filed on this repository. You can resolve it\nor dismiss it once you have reviewed the failure.\nCOMMENT\n"
+        - create_issue
+        - comment_pr
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - save_cache:
+                name: Save dependency cache
+                key: |
+                  deps-<< parameters.cache_version >>-{{ arch }}-{{ checksum "Cargo.lock" }}
+                paths:
+                - ~/.cargo/registry
+                - ~/.cargo/git
+        - when:
+            condition: << parameters.use_cache >>
+            steps:
+            - save_cache:
+                name: Save toolchain cache
+                key: optional-rustup-<< parameters.cache_version >>-{{ arch }}-
+                paths:
+                - ~/.rustup
+      security:
+        executor:
+          name: audit_env
+          resource_class: << parameters.resource_class >>
+        parameters:
+          resource_class:
+            type: string
+            default: small
+          ignore_advisories:
+            default: ''
+            type: string
+          cargo_audit:
+            default: true
+            type: boolean
+          sonarcloud:
+            default: true
+            type: boolean
+          clippy_report:
+            default: false
+            type: boolean
+          clippy_report_path:
+            default: clippy-report.json
+            type: string
+          use_cache:
+            default: true
+            type: boolean
+          debug:
+            default: false
+            type: boolean
+        steps:
+        - checkout:
+            method: full
+        - when:
+            condition: << parameters.debug >>
+            steps:
+            - run:
+                name: parameters
+                command: |
+                  echo "ignore_advisories: << parameters.ignore_advisories >>"
+                  echo "cargo_audit: << parameters.cargo_audit >>"
+                  echo "sonarcloud: << parameters.sonarcloud >>"
+                  echo "clippy_report: << parameters.clippy_report >>"
+                  echo "clippy_report_path: << parameters.clippy_report_path >>"
+                  echo "use_cache: << parameters.use_cache >>"
+        - when:
+            condition: << parameters.cargo_audit >>
+            steps:
+            - cargo_audit:
+                ignore_advisories: << parameters.ignore_advisories >>
+        - when:
+            condition: << parameters.sonarcloud >>
+            steps:
+            - when:
+                condition:
+                  and:
+                  - or:
+                    - equal:
+                      - main
+                      - $CIRCLE_BRANCH
+                    - equal:
+                      - master
+                      - $CIRCLE_BRANCH
+                  - equal:
+                    - false
+                    - << parameters.clippy_report >>
+                steps:
+                - run:
+                    name: Refuse to scan main without clippy_report
+                    command: |
+                      # The heredoc operator is escaped as \<< because CircleCI
+                      # reads a bare one as an unclosed parameter tag and
+                      # rejects the config -- same convention as idiomatic_rust.
+                      cat \<<'MSG' >&2
+                      ERROR: sonarcloud scans main but clippy_report is false
+                      (the default).
+
+                      Without clippy_report, SonarQube Cloud's Rust analyzer
+                      cold-builds the dependency graph inside the scanner with
+                      no cargo cache, rustc gets OOM-killed on this job's
+                      audit_env resource class, and the scanner reports
+                      success anyway -- a false-green scan with no Clippy
+                      findings.
+
+                      Fix: run idiomatic_rust (or idiomatic_rust_pinned) first
+                      with clippy_report: true, add this job's `requires:` on
+                      it, and set clippy_report: true here too.
+                      MSG
+                      exit 1
+            - when:
+                condition: << parameters.clippy_report >>
+                steps:
+                - attach_workspace:
+                    at: .
+                - run:
+                    name: Point SonarQube Cloud at the imported Clippy report
+                    command: |
+                      # The Rust analyzer auto-runs `cargo clippy` unless told not
+                      # to. It cannot succeed here: this job has no cargo cache, so
+                      # the sensor cold-builds the whole dependency graph on the
+                      # audit_env class and rustc is OOM-killed. Worse, the scanner
+                      # logs the failure, reports the sensor as done and still exits
+                      # 0 -- so the job goes green having contributed no Clippy
+                      # findings at all. Import the report idiomatic_rust already
+                      # produced instead.
+                      PROPS=sonar-project.properties
+                      REPORT="<< parameters.clippy_report_path >>"
+
+                      if [ ! -f "${REPORT}" ]; then
+                        echo "ERROR: Clippy report not found at ${REPORT}" >&2
+                        echo "Run idiomatic_rust with clippy_report: true and add it to this job's requires:" >&2
+                        exit 1
+                      fi
+                      echo "Clippy report: ${REPORT} ($(wc -l < "${REPORT}") lines)"
+
+                      # sonarcloud/scan runs a bare `sonar-scanner` with no way to
+                      # pass -D properties, so the settings go into the scanner
+                      # config file, which overrides the organization and project
+                      # settings held in the SonarQube Cloud UI.
+                      #
+                      # Existing definitions of these two keys are deleted rather
+                      # than shadowed by appending: a properties file with a key
+                      # defined twice resolves by last-wins, but leaning on that is
+                      # fragile and leaves a file that reads as self-contradictory.
+                      # Deleting also makes an overridden consumer value visible in
+                      # the log instead of silently losing it.
+                      KEYS='sonar\.rust\.clippy(\.enabled|Report\.reportPaths)'
+                      if [ -f "${PROPS}" ]; then
+                        if grep -qE "^[[:space:]]*${KEYS}[[:space:]]*[=:]" "${PROPS}"; then
+                          echo "Replacing existing settings in ${PROPS}:"
+                          grep -nE "^[[:space:]]*${KEYS}[[:space:]]*[=:]" "${PROPS}"
+                          sed -i -E "/^[[:space:]]*${KEYS}[[:space:]]*[=:]/d" "${PROPS}"
+                        fi
+                      fi
+
+                      {
+                        echo ""
+                        echo "# Appended by circleci-toolkit security (clippy_report: true)"
+                        echo "sonar.rust.clippy.enabled=false"
+                        echo "sonar.rust.clippyReport.reportPaths=${REPORT}"
+                      } >> "${PROPS}"
+
+                      echo "--- ${PROPS} ---"
+                      cat "${PROPS}"
+            - when:
+                condition: << parameters.use_cache >>
+                steps:
+                - sonarcloud/scan
+            - unless:
+                condition: << parameters.use_cache >>
+                steps:
+                - run:
+                    name: SonarQube Cloud (uncached)
+                    command: |
+                      #!/usr/bin/env bash
+                      # Run the SonarQube Cloud scanner from a fresh, checksum-verified download.
+                      set -euo pipefail
+
+                      : "${SONAR_TOKEN:?Environment variable SONAR_TOKEN is required}"
+
+                      VERSION=8.5.0.16571
+                      case "$(uname -m)" in
+                        arm64 | aarch64)
+                          ARCH=aarch64
+                          SHA256=7f6e2d95375765edcf02f370185f5d5976da55b3f8f3ef594d46f207abefb9d8
+                          ;;
+                        *)
+                          ARCH=x64
+                          SHA256=62a200079f5ed38682e59ce5fb507f75b7a3c8dd672cfaf647be15a2406422cd
+                          ;;
+                      esac
+
+                      NAME="sonar-scanner-cli-${VERSION}-linux-${ARCH}.zip"
+                      WORK=$(mktemp -d)
+                      curl -fsSL --retry 3 -o "${WORK}/${NAME}" \
+                        "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/${NAME}"
+                      echo "${SHA256}  ${WORK}/${NAME}" | sha256sum -c -
+                      unzip -qq "${WORK}/${NAME}" -d "${WORK}"
+
+                      export SONAR_USER_HOME="${WORK}/.sonar"
+                      "${WORK}/sonar-scanner-${VERSION}-linux-${ARCH}/bin/sonar-scanner"
 workflows:
   local:
     jobs:
-      - hello
+    - tk/idiomatic_rust:
+        use_cache: false
+    - tk/test_doc_build:
+        use_cache: false
+    - tk/common_tests:
+        use_cache: false
+        min_rust_version: '1.85'
+    - tk/msrv_verify:
+        use_cache: false
+    - tk/msrv_build:
+        use_cache: false
+        min_rust_version: '1.85'
+    - tk/required_builds:
+        use_cache: false
+        min_rust_version: '1.85'
+    - tk/code_coverage:
+        use_cache: false
+        codecov: false
+        resource_class: medium
+    - tk/optional_builds:
+        use_cache: false
+    - tk/security:
+        name: security (expected to fail at Sonar sign-in)
+        use_cache: false
+        pre-steps:
+        - run:
+            name: Placeholder Sonar token
+            command: echo 'export SONAR_TOKEN=placeholder' >> "$BASH_ENV"
