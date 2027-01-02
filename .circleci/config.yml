@@ -8,7 +8,21 @@ jobs:
     steps:
       - run: echo "local pipeline ran"
 
+  # Must be refused once the context is restricted to the shared pipeline.
+  borrow-context:
+    docker:
+      - image: cimg/base:current
+    steps:
+      - run:
+          name: Is PROBE_MARKER supplied
+          command: |
+            if [ -n "${PROBE_MARKER:-}" ]; then echo present; else echo absent; exit 1; fi
+
 workflows:
   local:
     jobs:
       - hello
+  borrow:
+    jobs:
+      - borrow-context:
+          context: ci-probe-restricted
